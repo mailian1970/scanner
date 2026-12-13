@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Scanner">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#111">
+<title>Scanner</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #111; color: #f2f2f2; font: 17px -apple-system, system-ui, sans-serif; }
+  .view { position: fixed; inset: 0; display: flex; flex-direction: column; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  .hidden { display: none !important; }
+  header { padding: 14px 16px 8px; }
+  h1 { margin: 0 0 10px; font-size: 26px; }
+  input[type=text] { width: 100%; font-size: 16px; padding: 12px; border-radius: 10px; border: 1px solid #333; background: #1c1c1e; color: #fff; }
+  #grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 12px; padding: 12px 16px; align-content: start; }
+  .thumb { position: relative; background: #222; border-radius: 8px; overflow: hidden; }
+  .thumb img { width: 100%; display: block; }
+  .thumb span { position: absolute; left: 6px; bottom: 6px; background: #000a; padding: 2px 7px; border-radius: 6px; font-size: 13px; }
+  .thumb button { position: absolute; top: 4px; right: 4px; width: 32px; height: 32px; min-height: 0; padding: 0; border-radius: 50%; background: #000b; font-size: 16px; }
+  .empty { grid-column: 1 / -1; color: #888; text-align: center; margin-top: 30vh; }
+  .bar { display: flex; gap: 10px; padding: 10px 16px 14px; }
+  button { flex: 1; min-height: 50px; border: 0; border-radius: 12px; font: 600 17px -apple-system, system-ui, sans-serif; color: #fff; background: #2c2c2e; }
+  button.main { background: #0a84ff; }
+  button:disabled { opacity: .4; }
+  button:focus-visible { outline: 3px solid #fff; }
+  #stage { flex: 1; position: relative; touch-action: none; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #busy { position: fixed; inset: 0; background: #000c; display: flex; align-items: center; justify-content: center; font-size: 20px; z-index: 9; }
+  .hint { text-align: center; color: #aaa; font-size: 14px; padding-top: 8px; }
+</style>
+</head>
+<body>
+
+<section id="list" class="view">
+  <header>
+    <h1>Scanner</h1>
+    <input id="name" type="text" placeholder="Dateiname (leer = Scan mit Datum)" autocomplete="off">
+  </header>
+  <div id="grid"></div>
+  <div class="bar">
+    <button id="photos" aria-label="Bild aus Fotos holen">Aus Fotos</button>
+    <button id="scan" class="main">＋ Seite scannen</button>
+  </div>
+  <div class="bar" style="padding-top:0">
+    <button id="clear">Alle löschen</button>
+    <button id="send" class="main">PDF senden</button>
+  </div>
+</section>
+
+<section id="edit" class="view hidden">
+  <div class="hint">Ecken auf die Blattecken ziehen</div>
+  <div id="stage"><canvas id="view"></canvas></div>
+  <div class="bar">
+    <button id="rotate">Drehen</button>
+    <button id="mode"></button>
+  </div>
+  <div class="bar" style="padding-top:0">
+    <button id="cancel">Abbrechen</button>
+    <button id="ok" class="main">Übernehmen</button>
+  </div>
+</section>
+
+<div id="busy" class="hidden">Bitte warten …</div>
+<input id="cam" type="file" accept="image/*" capture="environment" hidden>
+<input id="lib" type="file" accept="image/*" hidden>
+
+<script src="scan-math.js"></script>
+<script>
+{
+  const $ = (id) => document.getElementById(id);
+  const MAX = 2400; // längste Seite in Pixeln: scharf genug für Text, PDF bleibt klein
+
+  // Seiten liegen in der Datenbank des Browsers, damit nichts verloren geht, wenn das iPhone die Seite neu lädt.
+  const db = new Promise((ok, err) => {
+    const r = indexedDB.open('scanner', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('pages', { keyPath: 'id' });
+    r.onsuccess = () => ok(r.result); r.onerror = () => err(r.error);
+  });
+  const tx = async (mode, fn) => { const d = await db; return new Promise((ok, err) => {
+    const t = d.transaction('pages', mode), req = fn(t.objectStore('pages'));
+    t.oncomplete = () => ok(req && req.result); t.onerror = () => err(t.error);
+  }); };
+  const allPages = () => tx('readonly', (s) => s.getAll());
+
+  async function renderList() {
+    const pages = await allPages(), grid = $('grid');
+    grid.querySelectorAll('img').forEach((i) => URL.revokeObjectURL(i.src));
+    grid.innerHTML = pages.length ? '' : '<div class="empty">Noch keine Seiten.<br>Tippen Sie auf „Seite scannen“.</div>';
+    pages.forEach((p, i) => {
+      const d = document.createElement('div'); d.className = 'thumb';
+      d.innerHTML = `<img alt="Seite ${i + 1}"><span>${i + 1}</span><button aria-label="Seite ${i + 1} löschen">✕</button>`;
+      d.querySelector('img').src = URL.createObjectURL(p.blob);
+      d.querySelector('button').onclick = async () => { if (confirm(`Seite ${i + 1} löschen?`)) { await tx('readwrite', (s) => s.delete(p.id)); renderList(); } };
+      grid.appendChild(d);
+    });
+    $('send').disabled = $('clear').disabled = !pages.length;
+  }
+
+  // ---------- Bearbeiten ----------
+  let src, corners, bw = localStorage.bw !== '0', drag = -1;
+  const view = $('view'), ctx = view.getContext('2d');
+  let scale = 1, ox = 0, oy = 0;
+  const show = (id) => { $('list').classList.toggle('hidden', id !== 'list'); $('edit').classList.toggle('hidden', id !== 'edit'); };
+  const busy = (on) => $('busy').classList.toggle('hidden', !on);
+  const setMode = () => { $('mode').textContent = bw ? 'Schwarzweiß' : 'Farbe'; localStorage.bw = bw ? '1' : '0'; };
+
+  function resetCorners() {
+    const w = src.width, h = src.height, m = 0.04; // shortcut: keine automatische Blatterkennung, Ecken starten knapp innen; bei Bedarf OpenCV nachrüsten
+    corners = [[w * m, h * m], [w * (1 - m), h * m], [w * (1 - m), h * (1 - m)], [w * m, h * (1 - m)]];
+  }
+
+  function draw() {
+    const r = view.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    view.width = r.width * dpr; view.height = r.height * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    scale = Math.min((r.width - 40) / src.width, (r.height - 40) / src.height);
+    ox = (r.width - src.width * scale) / 2; oy = (r.height - src.height * scale) / 2;
+    ctx.clearRect(0, 0, r.width, r.height);
+    ctx.drawImage(src, ox, oy, src.width * scale, src.height * scale);
+    const pts = corners.map(([x, y]) => [ox + x * scale, oy + y * scale]);
+    ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath();
+    ctx.fillStyle = 'rgba(10,132,255,.15)'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#0a84ff'; ctx.stroke();
+    pts.forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x, y, 14, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke(); });
+  }
+
+  const local = (e) => { const r = view.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  view.addEventListener('pointerdown', (e) => {
+    const [x, y] = local(e); let best = 1e9;
+    corners.forEach(([cx, cy], i) => { const d = Math.hypot(ox + cx * scale - x, oy + cy * scale - y); if (d < best) { best = d; drag = i; } });
+    if (best > 60) drag = -1; else view.setPointerCapture(e.pointerId);
+  });
+  view.addEventListener('pointermove', (e) => {
+    if (drag < 0) return;
+    const [x, y] = local(e);
+    corners[drag] = [Math.min(Math.max((x - ox) / scale, 0), src.width), Math.min(Math.max((y - oy) / scale, 0), src.height)];
+    draw();
+  });
+  view.addEventListener('pointerup', () => { drag = -1; });
+  addEventListener('resize', () => { if (src && !$('edit').classList.contains('hidden')) draw(); });
+
+  async function openImage(file) {
+    if (!file) return;
+    busy(true);
+    try {
+      const url = URL.createObjectURL(file), img = new Image();
+      await new Promise((ok, err) => { img.onload = ok; img.onerror = () => err(new Error('Bild konnte nicht gelesen werden')); img.src = url; });
+      const s = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+      src = document.createElement('canvas');
+      src.width = Math.round(img.naturalWidth * s); src.height = Math.round(img.naturalHeight * s);
+      src.getContext('2d').drawImage(img, 0, 0, src.width, src.height);
+      URL.revokeObjectURL(url);
+      resetCorners(); show('edit'); draw();
+    } catch (e) { alert(e.message); } finally { busy(false); }
+  }
+
+  $('rotate').onclick = () => {
+    const c = document.createElement('canvas'); c.width = src.height; c.height = src.width;
+    const g = c.getContext('2d'); g.translate(c.width, 0); g.rotate(Math.PI / 2); g.drawImage(src, 0, 0);
+    src = c; resetCorners(); draw();
+  };
+  $('mode').onclick = () => { bw = !bw; setMode(); };
+  $('cancel').onclick = () => { src = null; show('list'); };
+  $('ok').onclick = () => {
+    busy(true);
+    setTimeout(async () => { // erst „Bitte warten“ zeigen, dann rechnen
+      try {
+        const [W, H] = ScanMath.outSize(corners, MAX);
+        const px = ScanMath.warp(src.getContext('2d').getImageData(0, 0, src.width, src.height), corners, W, H);
+        if (bw) ScanMath.blackWhite(px, W, H);
+        const c = document.createElement('canvas'); c.width = W; c.height = H;
+        c.getContext('2d').putImageData(new ImageData(px, W, H), 0, 0);
+        const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.85));
+        await tx('readwrite', (s) => s.put({ id: Date.now(), blob, w: W, h: H }));
+        src = null; show('list'); renderList();
+      } catch (e) { alert('Seite konnte nicht gespeichert werden: ' + e.message); } finally { busy(false); }
+    }, 30);
+  };
+
+  // ---------- Senden ----------
+  function fileName() {
+    const n = $('name').value.trim().replace(/[\\/:*?"<>|]/g, '-');
+    if (n) return n.replace(/\.pdf$/i, '') + '.pdf';
+    const d = new Date(), z = (v) => String(v).padStart(2, '0');
+    return `Scan ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}.pdf`;
+  }
+
+  $('send').onclick = async () => {
+    busy(true);
+    let file;
+    try {
+      const pages = await allPages();
+      const pdf = ScanMath.buildPdf(await Promise.all(pages.map(async (p) => ({ jpeg: new Uint8Array(await p.blob.arrayBuffer()), w: p.w, h: p.h }))));
+      file = new File([pdf], fileName(), { type: 'application/pdf' });
+    } catch (e) { busy(false); return alert('PDF konnte nicht erstellt werden: ' + e.message); }
+    busy(false);
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      // Öffnet das Teilen-Menü des iPhones: Mail, Proton Mail, Dropbox, „In Dateien sichern“ …
+      try { await navigator.share({ files: [file], title: file.name }); }
+      catch (e) { if (e.name !== 'AbortError') alert('Teilen ging nicht: ' + e.message); }
+    } else {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+  };
+
+  $('clear').onclick = async () => { if (confirm('Alle Seiten löschen?')) { await tx('readwrite', (s) => s.clear()); $('name').value = ''; renderList(); } };
+  $('scan').onclick = () => $('cam').click();
+  $('photos').onclick = () => $('lib').click();
+  for (const id of ['cam', 'lib']) $(id).onchange = (e) => { openImage(e.target.files[0]); e.target.value = ''; };
+
+  setMode(); renderList();
+}
+</script>
+</body>
+</html>
